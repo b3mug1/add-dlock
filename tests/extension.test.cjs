@@ -42,42 +42,46 @@ test("popup setting updates network rules and storage together", async () => {
   assert.equal(calls[1].enabled, false);
 });
 
-test("player ad is skipped by jumping currentTime to duration", () => {
-  let interval;
+function createPlayerFixture({ active = false, duration = 15 } = {}) {
+  const listeners = new Map();
+  const observers = new Map();
+  const postedStates = [];
   let storageListener;
-  let clicks = 0;
-
-  let playCalls = 0;
+  let interval;
+  let buttons = [];
+  let overlay = null;
   const video = {
-    muted: false, playbackRate: 1, currentTime: 0, duration: 15, paused: false,
-    play() { playCalls++; return Promise.resolve(); }
+    tagName: "VIDEO",
+    currentSrc: active ? "https://video.example/ad" : "https://video.example/outgoing-content",
+    currentTime: 2,
+    duration,
+    readyState: 2,
+    muted: false,
+    playbackRate: 1.25,
+    paused: true,
+    closest: () => player,
+    play() { assert.fail("the extension should not resume a user-paused video"); }
   };
-  const button = { disabled: false, getClientRects: () => [1], click: () => { clicks++; } };
-
   const player = {
+    isConnected: true,
+    adClass: active ? "ad-showing" : "",
+    matches: (selector) => selector.split(", ").includes(`.${player.adClass}`),
     querySelector(selector) {
-      if (selector === ".ytp-ad-skip-button-modern") return button;
       if (selector === "video") return video;
-      return null;
-    }
-  };
-
-  let adShowing = true;
-  const fakeBody = { nodeType: 1 };
-  const document = {
-    documentElement: { appendChild() {} },
-    body: fakeBody,
-    createElement: () => ({ id: "", textContent: "" }),
-    getElementById: () => null,
-    querySelector: (sel) => {
-      if (sel.includes("ad-showing") && adShowing) return player;
-      if (sel === ".html5-video-player video") return video;
+      if (selector === ".ytp-ad-player-overlay-layout") return overlay;
       return null;
     },
-    querySelectorAll: () => [],
-    addEventListener() {}
+    querySelectorAll: (selector) => selector.includes(".ytp-ad-skip-button-modern") ? buttons : []
   };
-
+  const document = {
+    documentElement: { appendChild() {} },
+    body: {},
+    createElement: () => ({}),
+    getElementById: (id) => id === "movie_player" ? player : null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (event, listener) => listeners.set(event, listener)
+  };
   const chrome = {
     runtime: {
       sendMessage: async () => ({ active: true }),
@@ -90,32 +94,125 @@ test("player ad is skipped by jumping currentTime to duration", () => {
   };
 
   loadScript("content.js", {
-    chrome,
-    document,
-    URL,
+    chrome, document, URL,
     window: {
-      setInterval(callback) { interval = callback; return 1; },
-      postMessage() {},
+      setInterval(callback) { interval = callback; },
+      postMessage(message) { postedStates.push(message.enabled); },
       addEventListener() {},
       location: { origin: "https://www.youtube.com", href: "https://www.youtube.com/watch?v=abcdefghijk", pathname: "/watch" }
     },
-    MutationObserver: class { observe() {} disconnect() {} }
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(target) { observers.set(target, this.callback); }
+      disconnect() {}
+    }
   });
 
-  // Во время рекламы: кнопка нажата, звук выключен, currentTime прыгнул к duration
-  assert.ok(clicks > 0, "skip button should be clicked");
-  assert.equal(video.muted, true, "video should be muted during ad");
-  assert.equal(video.currentTime, video.duration, "currentTime should jump to duration");
+  return {
+    player, video, postedStates, interval,
+    setButtons(elements) { buttons = elements; },
+    setOverlay(element) { overlay = element; },
+    notifyPlayer() { observers.get(player)(); },
+    dispatch(event) { return listeners.get(event)({ target: video }); },
+    disable() { storageListener({ enabled: { newValue: false } }, "local"); }
+  };
+}
 
-  // Реклама закончилась — звук и скорость восстанавливаются
-  adShowing = false;
-  interval();
-  assert.equal(video.muted, false, "muted should be restored after ad");
-  assert.equal(video.playbackRate, 1, "playbackRate should be restored after ad");
+test("an ad seeks as soon as media data is available and restores playback after the ad", () => {
+  const fixture = createPlayerFixture({ active: true, duration: NaN });
+  const { player, video } = fixture;
+  assert.equal(video.currentTime, 2);
+  assert.equal(video.muted, true);
+  assert.equal(video.playbackRate, 16);
 
-  video.paused = true;
-  interval();
-  assert.equal(playCalls, 0, "a user-paused video should stay paused without an enforcement dialog");
+  video.readyState = 1;
+  video.duration = 15;
+  fixture.dispatch("durationchange");
+  assert.equal(video.currentTime, 2, "metadata alone is too early to seek a MediaSource ad");
+  video.readyState = 2;
+  fixture.dispatch("loadeddata");
+  assert.equal(video.currentTime, 15);
+
+  player.adClass = "";
+  fixture.notifyPlayer();
+  assert.equal(video.muted, false);
+  assert.equal(video.playbackRate, 1.25);
+
+  video.currentTime = 42;
+  fixture.interval();
+  assert.equal(video.currentTime, 42, "a user-paused main video stays put");
+});
+
+test("ad-interrupting never seeks the outgoing content source or a source returned by the skip button", async () => {
+  const fixture = createPlayerFixture();
+  const { player, video } = fixture;
+  player.adClass = "ad-interrupting";
+  fixture.notifyPlayer();
+  assert.equal(video.currentTime, 2);
+  assert.equal(video.playbackRate, 1.25);
+
+  video.currentSrc = "https://video.example/preroll";
+  video.currentTime = 0;
+  await fixture.dispatch("yt-navigate-finish");
+  assert.equal(video.currentTime, 15);
+  assert.equal(video.playbackRate, 16);
+
+  let clicks = 0;
+  const button = {
+    disabled: true,
+    getAttribute: () => null,
+    getClientRects: () => [1],
+    click() {
+      clicks++;
+      video.currentSrc = "https://video.example/main";
+      video.duration = 200;
+      video.currentTime = 34;
+    }
+  };
+  fixture.setButtons([button]);
+  fixture.notifyPlayer();
+  assert.equal(clicks, 0);
+
+  button.disabled = false;
+  fixture.notifyPlayer();
+  fixture.dispatch("timeupdate");
+  assert.equal(clicks, 1);
+  assert.equal(video.currentTime, 34);
+  assert.equal(video.muted, false);
+  assert.equal(video.playbackRate, 1.25);
+});
+
+test("a new source is protected even if the player leaves the ad class in place", () => {
+  const fixture = createPlayerFixture({ active: true });
+  const { video } = fixture;
+  assert.equal(video.currentTime, 15);
+  video.currentSrc = "https://video.example/main";
+  video.currentTime = 8;
+  video.duration = 210;
+  fixture.dispatch("loadedmetadata");
+  assert.equal(video.currentTime, 8);
+  assert.equal(video.muted, false);
+  assert.equal(video.playbackRate, 1.25);
+});
+
+test("a new visible ad overlay confirms a second creative in a continuous ad break", () => {
+  const fixture = createPlayerFixture({ active: true });
+  const { video } = fixture;
+  const firstOverlay = { getClientRects: () => [1] };
+  fixture.setOverlay(firstOverlay);
+  fixture.notifyPlayer();
+
+  video.currentSrc = "https://video.example/second-ad";
+  video.currentTime = 0;
+  video.duration = 20;
+  fixture.dispatch("loadeddata");
+  assert.equal(video.currentTime, 0, "a lingering overlay does not identify new media");
+
+  fixture.setOverlay({ getClientRects: () => [1] });
+  fixture.notifyPlayer();
+  assert.equal(video.currentTime, 20);
+  assert.equal(video.muted, true);
+  assert.equal(video.playbackRate, 16);
 });
 
 test("DOM mutation bursts schedule at most one content scan per 100ms", () => {
@@ -175,62 +272,19 @@ test("DOM mutation bursts schedule at most one content scan per 100ms", () => {
 });
 
 test("video state is restored when extension is disabled mid-ad", () => {
-  let storageListener;
-  const postedStates = [];
-  const video = { muted: false, playbackRate: 1, currentTime: 0, duration: 20 };
-  const player = {
-    querySelector(selector) {
-      if (selector === "video") return video;
-      return null;
-    }
-  };
-  let adShowing = true;
-  const fakeBody = { nodeType: 1 };
-  const document = {
-    documentElement: { appendChild() {} },
-    body: fakeBody,
-    createElement: () => ({ id: "", textContent: "" }),
-    getElementById: () => null,
-    querySelector: (sel) => sel.includes("ad-showing") && adShowing ? player : null,
-    querySelectorAll: () => [],
-    addEventListener() {}
-  };
-  const chrome = {
-    runtime: {
-      sendMessage: async () => ({ active: true }),
-      onMessage: { addListener() {} }
-    },
-    storage: {
-      local: { get: (_key, callback) => callback({ enabled: true }) },
-      onChanged: { addListener(listener) { storageListener = listener; } }
-    }
-  };
-  loadScript("content.js", {
-    chrome,
-    document,
-    URL,
-    window: {
-      setInterval() { return 1; },
-      postMessage(message) { postedStates.push(message.enabled); },
-      addEventListener() {},
-      location: { origin: "https://www.youtube.com", href: "https://www.youtube.com/watch?v=abcdefghijk", pathname: "/watch" }
-    },
-    MutationObserver: class { observe() {} disconnect() {} }
-  });
-
-  assert.equal(video.muted, true, "muted during ad");
-
-  // Пользователь выключает расширение
-  storageListener({ enabled: { newValue: false } }, "local");
-  assert.equal(video.muted, false, "muted restored after disable");
-  assert.equal(video.playbackRate, 1, "playbackRate restored after disable");
-  assert.deepEqual(postedStates, [true, false], "main-world state follows storage");
+  const fixture = createPlayerFixture({ active: true });
+  assert.equal(fixture.video.muted, true);
+  fixture.disable();
+  assert.equal(fixture.video.muted, false);
+  assert.equal(fixture.video.playbackRate, 1.25);
+  assert.deepEqual(fixture.postedStates, [true, false]);
 });
 
 test("main-world script strips ad fields and follows the popup state", async () => {
   let messageListener;
   let attestationRequests = 0;
   const window = {
+    location: { href: "https://www.youtube.com/watch?v=abcdefghijk", origin: "https://www.youtube.com" },
     addEventListener(type, listener) {
       if (type === "message") messageListener = listener;
     },
@@ -265,7 +319,8 @@ test("main-world script strips ad fields and follows the popup state", async () 
   assert.equal(filteredBody.auxiliaryUi.message, "preserved player UI data");
   assert.equal(filteredBody.playabilityStatus.status, "OK");
 
-  messageListener({ source: window, data: { source: "yt-ad-blocker", enabled: false } });
+  messageListener({ source: window, origin: window.location.origin,
+    data: { source: "yt-ad-blocker", enabled: false } });
   window.ytInitialPlayerResponse = { adPlacements: [{}] };
   assert.equal(window.ytInitialPlayerResponse.adPlacements.length, 1);
 
@@ -277,6 +332,73 @@ test("main-world script strips ad fields and follows the popup state", async () 
   assert.equal(attestationRequests, 1, "attestation request should reach YouTube");
 });
 
+test("SPA player payloads are filtered without modifying unrelated fetch responses", async () => {
+  const body = [{ playerResponse: { adPlacements: [{}], videoDetails: { videoId: "abcdefghijk" } } }];
+  const window = {
+    location: { href: "https://www.youtube.com/watch?v=abcdefghijk" },
+    addEventListener() {},
+    fetch: async () => new Response(JSON.stringify(body))
+  };
+  loadScript("inject.js", { window, Response, Headers, URL });
+
+  const getWatch = await window.fetch(new Request("https://www.youtube.com/youtubei/v1/get_watch?key=test"));
+  const next = await window.fetch("/youtubei/v1/next");
+  const watch = await window.fetch(new URL("/watch?v=abcdefghijk&pbj=1", window.location.href));
+  for (const response of [getWatch, next, watch]) {
+    const copy = response.clone();
+    const expected = [{ playerResponse: { videoDetails: { videoId: "abcdefghijk" } } }];
+    assert.deepEqual(await response.json(), expected);
+    assert.deepEqual(await copy.json(), expected);
+  }
+
+  const external = await window.fetch("https://example.com/youtubei/v1/player");
+  assert.deepEqual(await external.json(), body);
+});
+
+test("XHR filters text and native JSON before earlier listeners can read them and resets on reuse", () => {
+  const original = { playerAds: [{}], videoDetails: { videoId: "abcdefghijk" } };
+  class XMLHttpRequest {
+    responseType = "";
+    readyState = 0;
+    status = 200;
+    open() {
+      this.data = structuredClone(original);
+      this.readyState = 1;
+    }
+    send() {
+      this.readyState = 4;
+      this.onreadystatechange();
+    }
+    get response() { return this.responseType === "json" ? this.data : this.responseText; }
+    get responseText() {
+      if (this.responseType === "json") throw new Error("InvalidStateError");
+      return JSON.stringify(this.data);
+    }
+  }
+  const window = { location: { href: "https://www.youtube.com/" }, addEventListener() {} };
+  loadScript("inject.js", { window, XMLHttpRequest, URL });
+
+  const xhr = new XMLHttpRequest();
+  let body;
+  xhr.onreadystatechange = () => { body = xhr.response; };
+  xhr.open("POST", "/youtubei/v1/player?test=1");
+  xhr.responseType = "json";
+  xhr.send();
+  assert.deepEqual(body, { videoDetails: original.videoDetails });
+  assert.equal(xhr.response, body);
+  assert.throws(() => xhr.responseText, /InvalidStateError/);
+
+  xhr.open("GET", new URL("https://www.youtube.com/watch?pbj=1"));
+  xhr.responseType = "text";
+  xhr.send();
+  assert.deepEqual(JSON.parse(body), { videoDetails: original.videoDetails });
+  assert.equal(xhr.responseText, body);
+
+  xhr.open("POST", "/youtubei/v1/att");
+  xhr.send();
+  assert.deepEqual(JSON.parse(body), original);
+});
+
 test("manifest loads the player hook before the isolated content script", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
   const [injected, isolated] = manifest.content_scripts;
@@ -285,11 +407,12 @@ test("manifest loads the player hook before the isolated content script", () => 
   assert.equal(injected.run_at, "document_start");
   assert.deepEqual(isolated.js, ["content.js"]);
   const rules = JSON.parse(fs.readFileSync(path.join(root, "rules.json"), "utf8"));
-  assert.equal(
-    rules.some((rule) => rule.condition.urlFilter?.includes("/youtubei/v1/att")),
-    false,
-    "attestation requests should not be blocked"
-  );
+  const blockRules = rules.filter(({ action }) => action.type === "block");
+  assert.ok(blockRules.every(({ condition }) =>
+    condition.initiatorDomains.includes("youtube.com") &&
+    condition.resourceTypes.every((type) => ["image", "ping", "stylesheet", "font", "object"].includes(type)) &&
+    !/\/youtubei\/|\/qoe/.test(condition.urlFilter ?? "")
+  ), "the network rules should allow player control and media requests");
 });
 
 test("global switch restores the previous ruleset when storage fails", async () => {

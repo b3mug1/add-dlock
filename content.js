@@ -2,6 +2,10 @@
 
 (() => {
   const STYLE_ID = "yt-ad-blocker-style";
+  const AD_STATE = ".ad-showing, .ad-interrupting";
+  const AD_OVERLAY = ".ytp-ad-player-overlay-layout";
+  const HAVE_CURRENT_DATA = 2;
+  const SKIP_RETRY_MS = 400;
 
   const AD_SELECTORS = [
     "ytd-ad-slot-renderer",
@@ -41,23 +45,21 @@
     ".ytp-ad-skip-button-modern",
     ".ytp-skip-ad-button",
     ".ytp-ad-skip-button",
-    ".ytp-ad-overlay-close-button",
     ".ytp-ad-skip-button-slot button"
-  ];
+  ].join(",");
 
   let enabled = true;
   let globallyEnabled = true;
   let contextKey = "";
   let lastContextCheck = 0;
   let lastScan = 0;
-  let adShowing = false;
   const seenAds = new WeakSet();
-  let savedMuted = false;
-  let savedRate = 1;
-  let savedVideo = null;
+  const contentSources = new WeakMap();
+  let player = null;
+  let playerObserver = null;
+  let ad = null;
   let observer = null;
   let observerTickTimer = null;
-  let skipAttempts = 0;
 
   // ── CSS-скрытие рекламных блоков ──────────────────────────────────────────
   function updateStyle() {
@@ -69,8 +71,11 @@
     if (existing || !document.documentElement) return;
     const style = document.createElement("style");
     style.id = STYLE_ID;
-    // Скрываем рекламу И enforcement-диалог через CSS
-    const allSelectors = [...AD_SELECTORS, ...ENFORCEMENT_SELECTORS];
+    // Keep the active player's ad controls visible so the skip button can be used.
+    const adSelectors = AD_SELECTORS.map((selector) =>
+      `${selector}:not(#movie_player.ad-showing *, #movie_player.ad-interrupting *)`
+    );
+    const allSelectors = [...adSelectors, ...ENFORCEMENT_SELECTORS];
     style.textContent = `
       ${allSelectors.join(",\n")} { display: none !important; }
 
@@ -112,74 +117,110 @@
     }
   }
 
-  // ── Восстановить нормальное воспроизведение после рекламы ─────────────────
-  function restoreVideo() {
-    if (!savedVideo) return;
-    savedVideo.muted = savedMuted;
-    savedVideo.playbackRate = savedRate;
-    savedVideo = null;
-    skipAttempts = 0;
+
+  function restoreAdPlayback() {
+    if (!ad?.playback) return;
+    const { video, muted, playbackRate } = ad.playback;
+    ad.playback = null;
+    video.muted = muted;
+    video.playbackRate = playbackRate;
   }
 
-  // ── Нажать кнопку «Пропустить» если она доступна ─────────────────────────
-  function tryClickSkip(player) {
-    for (const sel of SKIP_SELECTORS) {
-      const btn = player.querySelector(sel);
-      if (btn && !btn.disabled && btn.getClientRects().length > 0) {
-        btn.click();
-        return true;
-      }
+  function resetAd() {
+    restoreAdPlayback();
+    ad = null;
+  }
+
+  function observePlayer(nextPlayer) {
+    if (nextPlayer === player) return;
+    resetAd();
+    playerObserver?.disconnect();
+    playerObserver = null;
+    player = nextPlayer;
+    if (!player) return;
+    playerObserver = new MutationObserver(handlePlayerAd);
+    playerObserver.observe(player, {
+      childList: true,
+      subtree: true,
+      attributeFilter: ["aria-disabled", "class", "disabled", "hidden", "style"]
+    });
+  }
+
+  function tryClickSkip() {
+    const button = [...player.querySelectorAll(SKIP_SELECTORS)].find((element) =>
+      !element.disabled && element.getAttribute("aria-disabled") !== "true" &&
+      element.getClientRects().length > 0
+    );
+    if (!button) {
+      ad.skipButton = null;
+      return false;
     }
-    return false;
+    const now = Date.now();
+    if (button === ad.skipButton && now - ad.lastClick < SKIP_RETRY_MS) return false;
+
+    ad.skipButton = button;
+    ad.lastClick = now;
+    ad.skipRequested = true;
+    restoreAdPlayback();
+    button.click();
+    return true;
   }
 
-  // ── Основная логика обработки рекламы в плеере ───────────────────────────
   function handlePlayerAd() {
-    if (!enabled) {
-      restoreVideo();
-      adShowing = false;
+    if (!enabled) return;
+    observePlayer(document.getElementById("movie_player"));
+    const video = player?.querySelector("video.html5-main-video") ?? player?.querySelector("video");
+    if (!player?.matches(AD_STATE)) {
+      resetAd();
+      if (video?.currentSrc) contentSources.set(video, video.currentSrc);
       return;
     }
 
-    const player = document.querySelector(".html5-video-player.ad-showing");
-    if (!player) {
-      restoreVideo();
-      adShowing = false;
-      return;
-    }
-
-    if (!adShowing) {
-      adShowing = true;
+    if (!ad) {
+      ad = { skipButton: null, lastClick: 0, skipRequested: false, media: null, playback: null };
       void chrome.runtime.sendMessage({ type: "REPORT_STATS", skipped: 1 }).catch(() => {});
     }
 
-    // 1) Попробовать нажать «Пропустить»
-    tryClickSkip(player);
-
-    const video = player.querySelector("video");
-    if (!video) return;
-
-    // Сохранить исходное состояние видео
-    if (savedVideo !== video) {
-      restoreVideo();
-      savedVideo = video;
-      savedMuted = video.muted;
-      savedRate = video.playbackRate;
-      skipAttempts = 0;
+    // The ad class can appear before the content source has been replaced.
+    const source = video?.currentSrc;
+    const canAdjust = Boolean(source && contentSources.get(video) !== source);
+    const overlay = player.querySelector(AD_OVERLAY);
+    const visibleOverlay = overlay?.getClientRects().length ? overlay : null;
+    const previous = ad.media;
+    if (previous && (previous.video !== video || previous.source !== source)) {
+      restoreAdPlayback();
+      // An ad pod can keep the ad classes between creatives. A new visible ad overlay
+      // confirms that the next source is another ad while the player switches media.
+      if (canAdjust && visibleOverlay && visibleOverlay !== previous.overlay && player.matches(".ad-showing")) {
+        ad.media = null;
+        ad.skipRequested = false;
+        ad.skipButton = null;
+      }
     }
+    if (canAdjust) ad.media ??= { video, source, overlay: null, seekDuration: null };
+    const media = ad.media;
+    if (media && media.video === video && media.source === source) media.overlay ??= visibleOverlay;
+    // Clicking can hand control back to the main video synchronously.
+    if (tryClickSkip() || ad.skipRequested || !canAdjust) return;
 
-    // 2) Мгновенный прыжок к концу рекламного видео
-    if (isFinite(video.duration) && video.duration > 0) {
-      video.currentTime = video.duration;
+    const duration = video.duration;
+    if (media.video !== video || media.source !== source ||
+        (media.seekDuration !== null && media.seekDuration !== duration)) {
+      restoreAdPlayback();
+      return;
     }
-
-    // 3) Заглушить на время рекламы
-    video.muted = true;
-
-    // 4) Запасной вариант: ускорение — только если прыжок не работает несколько тиков
-    skipAttempts++;
-    if (skipAttempts > 4 && video.playbackRate < 16) {
-      video.playbackRate = 16;
+    ad.playback ??= { video, muted: video.muted, playbackRate: video.playbackRate };
+    if (!video.muted) video.muted = true;
+    if (video.playbackRate !== 16) {
+      try { video.playbackRate = 16; } catch (_) { /* Some media engines limit the rate. */ }
+    }
+    // Seeking on metadata alone can leave a MediaSource ad at the end without an ended event.
+    if (media.seekDuration === null && video.readyState >= HAVE_CURRENT_DATA && !video.seeking &&
+        Number.isFinite(duration) && duration > 0 && video.currentTime < duration) {
+      try {
+        video.currentTime = duration;
+        media.seekDuration = duration;
+      } catch (_) { /* Retry after the next media event. */ }
     }
   }
 
@@ -248,7 +289,10 @@
     if (observer) return;
     const target = document.body || document.documentElement;
     if (!target) return;
-    observer = new MutationObserver(scheduleObserverTick);
+    observer = new MutationObserver(() => {
+      if (!player?.isConnected) handlePlayerAd();
+      scheduleObserverTick();
+    });
     observer.observe(target, {
       childList: true,
       subtree: true,
@@ -259,6 +303,7 @@
   function teardownObserver() {
     observer?.disconnect();
     observer = null;
+    observePlayer(null);
     if (observerTickTimer !== null) {
       window.clearTimeout(observerTickTimer);
       observerTickTimer = null;
@@ -278,8 +323,6 @@
     if (enabled) init();
     else {
       teardownObserver();
-      restoreVideo();
-      adShowing = false;
       updateStyle();
     }
   }
@@ -319,8 +362,14 @@
     refreshContext(true);
   }, { once: true });
 
-  document.addEventListener("yt-navigate-finish", () => refreshContext(true));
+  document.addEventListener("yt-navigate-finish", () => refreshContext(true).then(handlePlayerAd));
   window.addEventListener("popstate", () => refreshContext(true));
+
+  for (const event of ["loadedmetadata", "loadeddata", "playing", "durationchange", "timeupdate", "emptied"]) {
+    document.addEventListener(event, ({ target }) => {
+      if (target.tagName === "VIDEO" && target.closest("#movie_player")) handlePlayerAd();
+    }, true);
+  }
 
   // Fallback-интервал на случай динамического обновления страницы
   window.setInterval(() => {

@@ -18,10 +18,7 @@
         "adservice.google.ru"
       ],
       "initiatorDomains": ["youtube.com"],
-      "resourceTypes": [
-        "image", "xmlhttprequest", "sub_frame", "ping",
-        "script", "stylesheet", "media", "font", "object"
-      ]
+      "resourceTypes": ["image", "ping", "stylesheet", "font", "object"]
     }
   },
   {
@@ -29,8 +26,9 @@
     "priority": 2,
     "action": { "type": "block" },
     "condition": {
-      "urlFilter": "||youtube.com/pagead/*",
-      "resourceTypes": ["xmlhttprequest", "sub_frame", "ping", "script"]
+      "urlFilter": "||youtube.com/pagead/",
+      "initiatorDomains": ["youtube.com"],
+      "resourceTypes": ["ping"]
     }
   },
   {
@@ -38,8 +36,9 @@
     "priority": 2,
     "action": { "type": "block" },
     "condition": {
-      "urlFilter": "||youtube.com/api/stats/ads*",
-      "resourceTypes": ["xmlhttprequest", "ping"]
+      "urlFilter": "||youtube.com/api/stats/ads^",
+      "initiatorDomains": ["youtube.com"],
+      "resourceTypes": ["ping"]
     }
   },
   {
@@ -47,8 +46,9 @@
     "priority": 2,
     "action": { "type": "block" },
     "condition": {
-      "urlFilter": "||youtube.com/ptracking*",
-      "resourceTypes": ["xmlhttprequest", "ping", "image"]
+      "urlFilter": "||youtube.com/ptracking^",
+      "initiatorDomains": ["youtube.com"],
+      "resourceTypes": ["ping", "image"]
     }
   },
   {
@@ -56,17 +56,9 @@
     "priority": 2,
     "action": { "type": "block" },
     "condition": {
-      "urlFilter": "||youtube.com/api/stats/atr*",
-      "resourceTypes": ["xmlhttprequest", "ping"]
-    }
-  },
-  {
-    "id": 7,
-    "priority": 2,
-    "action": { "type": "block" },
-    "condition": {
-      "urlFilter": "||youtube.com/api/stats/qoe*",
-      "resourceTypes": ["xmlhttprequest", "ping"]
+      "urlFilter": "||youtube.com/api/stats/atr^",
+      "initiatorDomains": ["youtube.com"],
+      "resourceTypes": ["ping"]
     }
   }
 ]
