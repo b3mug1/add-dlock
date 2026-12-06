@@ -1,7 +1,14 @@
 "use strict";
 
 (() => {
-  const AD_FIELDS = ["adPlacements", "adSlots", "playerAds"];
+  const AD_FIELDS = new Set([
+    "adPlacements", "adSlots", "playerAds", "adBreakHeartbeatParams"
+  ]);
+  const AD_RENDERERS = new Set([
+    "adBreakServiceRenderer",
+    "adSlotRenderer", "actionCompanionAdRenderer", "aboveFeedAdLayoutRenderer",
+    "inFeedAdLayoutRenderer", "displayAdRenderer"
+  ]);
   const ISOLATED_SOURCE = "yt-ad-blocker";
   let enabled = true;
 
@@ -20,31 +27,84 @@
 
   function stripPlayerAds(payload) {
     let changed = false;
-    // get_watch and PBJ can wrap the playerResponse in an array.
-    for (const entry of Array.isArray(payload) ? payload : [payload]) {
-      for (const player of [entry, entry?.playerResponse, entry?.response?.playerResponse]) {
-        if (!player || typeof player !== "object") continue;
-        for (const field of AD_FIELDS) {
-          if (Object.hasOwn(player, field) && Reflect.deleteProperty(player, field)) {
+    const pending = [payload];
+    const seen = new WeakSet();
+    while (pending.length) {
+      const value = pending.pop();
+      if (!value || typeof value !== "object" || seen.has(value)) continue;
+      seen.add(value);
+      if (Array.isArray(value)) {
+        for (let index = value.length - 1; index >= 0; index--) {
+          const child = value[index];
+          const fields = child && typeof child === "object" ? Object.keys(child) : [];
+          if (fields.length === 1 && AD_RENDERERS.has(fields[0]) && !Object.isSealed(value)) {
+            value.splice(index, 1);
             changed = true;
+          } else {
+            pending.push(child);
           }
+        }
+        continue;
+      }
+      for (const [key, child] of Object.entries(value)) {
+        if (AD_FIELDS.has(key) || AD_RENDERERS.has(key)) {
+          changed = Reflect.deleteProperty(value, key) || changed;
+        } else if (child && typeof child === "object") {
+          pending.push(child);
         }
       }
     }
     return changed;
   }
 
-  function hookInitialPlayerResponse() {
-    let stored = window.ytInitialPlayerResponse;
-    if (enabled) stripPlayerAds(stored);
-    Object.defineProperty(window, "ytInitialPlayerResponse", {
+  function watchAssignment(object, key, transform) {
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    if (descriptor && (!descriptor.configurable || !("value" in descriptor) || !descriptor.writable)) return;
+    if (!descriptor && !Object.isExtensible(object)) return;
+    let stored = transform(object[key]);
+    Object.defineProperty(object, key, {
       configurable: true,
+      enumerable: descriptor?.enumerable ?? true,
       get() { return stored; },
-      set(value) {
-        if (enabled) stripPlayerAds(value);
-        stored = value;
-      }
+      set(value) { stored = transform(value); }
     });
+  }
+
+  function filterBootstrap(value) {
+    if (enabled) stripPlayerAds(value);
+    return value;
+  }
+
+  function filterSerializedPlayerResponse(response) {
+    if (typeof response !== "string") return filterBootstrap(response);
+    if (!enabled) return response;
+    try {
+      const data = JSON.parse(response);
+      if (stripPlayerAds(data)) return JSON.stringify(data);
+    } catch (_) { /* Preserve non-JSON player arguments. */ }
+    return response;
+  }
+
+  function hookPlayerBootstrap() {
+    const observed = new WeakSet();
+    function watch(object, setup) {
+      if (object && typeof object === "object" && !observed.has(object)) {
+        observed.add(object);
+        setup(object);
+      }
+      return object;
+    }
+    function setupArgs(args) {
+      watchAssignment(args, "raw_player_response", filterBootstrap);
+      watchAssignment(args, "player_response", filterSerializedPlayerResponse);
+    }
+    function setupConfig(config) {
+      watchAssignment(config, "args", (args) => watch(args, setupArgs));
+    }
+    watchAssignment(window, "ytplayer", (player) => watch(player, (value) => {
+      watchAssignment(value, "bootstrapPlayerResponse", filterBootstrap);
+      watchAssignment(value, "config", (config) => watch(config, setupConfig));
+    }));
   }
 
   function preserveResponseMetadata(replacement, metadata) {
@@ -146,7 +206,9 @@
     }
   });
 
-  try { hookInitialPlayerResponse(); } catch (_) {}
+  try { watchAssignment(window, "ytInitialPlayerResponse", filterBootstrap); } catch (_) {}
+  try { watchAssignment(window, "ytInitialData", filterBootstrap); } catch (_) {}
+  try { hookPlayerBootstrap(); } catch (_) {}
   try { hookFetch(); } catch (_) {}
   try { hookXhr(); } catch (_) {}
 })();

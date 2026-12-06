@@ -10,7 +10,13 @@
   const AD_SELECTORS = [
     "ytd-ad-slot-renderer",
     "ytd-display-ad-renderer",
+    "ytd-above-feed-ad-layout-renderer",
+    "yt-above-feed-ad-layout-renderer",
+    "yt-above-feed-ad-layout-view-model",
     "ytd-in-feed-ad-layout-renderer",
+    "yt-in-feed-ad-layout-view-model",
+    "yt-action-companion-ad-view-model",
+    "#secondary :is(yt-lockup-view-model, yt-top-banner-image-text-icon-buttoned-layout-view-model):has(yt-ad-avatar-lockup-view-model)",
     "ytd-promoted-video-renderer",
     "ytd-promoted-sparkles-web-renderer",
     "ytd-search-pyv-renderer",
@@ -146,7 +152,7 @@
     });
   }
 
-  function tryClickSkip() {
+  function tryClickSkip(video) {
     const button = [...player.querySelectorAll(SKIP_SELECTORS)].find((element) =>
       !element.disabled && element.getAttribute("aria-disabled") !== "true" &&
       element.getClientRects().length > 0
@@ -160,7 +166,7 @@
 
     ad.skipButton = button;
     ad.lastClick = now;
-    ad.skipRequested = true;
+    ad.skipAttempt = { media: ad.media, duration: video?.duration };
     restoreAdPlayback();
     button.click();
     return true;
@@ -177,7 +183,7 @@
     }
 
     if (!ad) {
-      ad = { skipButton: null, lastClick: 0, skipRequested: false, media: null, playback: null };
+      ad = { skipButton: null, lastClick: 0, skipAttempt: null, media: null, playback: null };
       void chrome.runtime.sendMessage({ type: "REPORT_STATS", skipped: 1 }).catch(() => {});
     }
 
@@ -193,17 +199,21 @@
       // confirms that the next source is another ad while the player switches media.
       if (canAdjust && visibleOverlay && visibleOverlay !== previous.overlay && player.matches(".ad-showing")) {
         ad.media = null;
-        ad.skipRequested = false;
+        ad.skipAttempt = null;
         ad.skipButton = null;
       }
     }
     if (canAdjust) ad.media ??= { video, source, overlay: null, seekDuration: null };
     const media = ad.media;
     if (media && media.video === video && media.source === source) media.overlay ??= visibleOverlay;
-    // Clicking can hand control back to the main video synchronously.
-    if (tryClickSkip() || ad.skipRequested || !canAdjust) return;
+    const duration = video?.duration;
+    const attempt = ad.skipAttempt;
+    // If the button did not finish the slot, seek only the same identified ad media.
+    const canSeekAfterClick = attempt && media && attempt.media === media &&
+      media.video === video && media.source === source && attempt.duration === duration &&
+      Date.now() - ad.lastClick >= SKIP_RETRY_MS && media.seekDuration === null;
+    if ((!canSeekAfterClick && tryClickSkip(video)) || !canAdjust || (attempt && !canSeekAfterClick)) return;
 
-    const duration = video.duration;
     if (media.video !== video || media.source !== source ||
         (media.seekDuration !== null && media.seekDuration !== duration)) {
       restoreAdPlayback();

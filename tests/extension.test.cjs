@@ -50,6 +50,7 @@ function createPlayerFixture({ active = false, duration = 15 } = {}) {
   let interval;
   let buttons = [];
   let overlay = null;
+  let now = 10000;
   const video = {
     tagName: "VIDEO",
     currentSrc: active ? "https://video.example/ad" : "https://video.example/outgoing-content",
@@ -94,7 +95,7 @@ function createPlayerFixture({ active = false, duration = 15 } = {}) {
   };
 
   loadScript("content.js", {
-    chrome, document, URL,
+    chrome, document, URL, Date: { now: () => now },
     window: {
       setInterval(callback) { interval = callback; },
       postMessage(message) { postedStates.push(message.enabled); },
@@ -112,6 +113,7 @@ function createPlayerFixture({ active = false, duration = 15 } = {}) {
     player, video, postedStates, interval,
     setButtons(elements) { buttons = elements; },
     setOverlay(element) { overlay = element; },
+    advance(ms) { now += ms; },
     notifyPlayer() { observers.get(player)(); },
     dispatch(event) { return listeners.get(event)({ target: video }); },
     disable() { storageListener({ enabled: { newValue: false } }, "local"); }
@@ -193,6 +195,22 @@ test("a new source is protected even if the player leaves the ad class in place"
   assert.equal(video.currentTime, 8);
   assert.equal(video.muted, false);
   assert.equal(video.playbackRate, 1.25);
+});
+
+test("a skip button that leaves the same ad playing falls back to seeking", () => {
+  const fixture = createPlayerFixture();
+  const { player, video } = fixture;
+  let clicks = 0;
+  fixture.setButtons([{ getAttribute: () => null, getClientRects: () => [1], click: () => clicks++ }]);
+  video.currentSrc = "https://video.example/ad";
+  player.adClass = "ad-showing";
+  fixture.notifyPlayer();
+  assert.equal(clicks, 1);
+  assert.equal(video.currentTime, 2);
+  fixture.advance(400);
+  fixture.dispatch("timeupdate");
+  assert.equal(video.currentTime, 15);
+  assert.equal(video.muted, true);
 });
 
 test("a new visible ad overlay confirms a second creative in a continuous ad break", () => {
@@ -353,6 +371,22 @@ test("SPA player payloads are filtered without modifying unrelated fetch respons
 
   const external = await window.fetch("https://example.com/youtubei/v1/player");
   assert.deepEqual(await external.json(), body);
+});
+
+test("player bootstrap and nested page data filter companion ads and ad scheduling", () => {
+  const window = { addEventListener() {} };
+  loadScript("inject.js", { window, URL });
+
+  window.ytplayer = {};
+  window.ytplayer.bootstrapPlayerResponse = { adBreakHeartbeatParams: {}, streamingData: { formats: [1] } };
+  window.ytplayer.config = { args: { raw_player_response: { adSlots: [1] } } };
+  window.ytplayer.config.args.player_response = JSON.stringify({ adPlacements: [1], videoDetails: { id: "main" } });
+  assert.deepEqual(window.ytplayer.bootstrapPlayerResponse, { streamingData: { formats: [1] } });
+  assert.deepEqual(window.ytplayer.config.args.raw_player_response, {});
+  assert.deepEqual(JSON.parse(window.ytplayer.config.args.player_response), { videoDetails: { id: "main" } });
+
+  window.ytInitialData = { contents: [{ aboveFeedAdLayoutRenderer: {} }, { videoRenderer: { id: "main" } }] };
+  assert.deepEqual(window.ytInitialData.contents, [{ videoRenderer: { id: "main" } }]);
 });
 
 test("XHR filters text and native JSON before earlier listeners can read them and resets on reuse", () => {
